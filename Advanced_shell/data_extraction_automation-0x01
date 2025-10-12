@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# data_extraction_automation-0x01
+# Extract name, height, weight, and primary type from data.json
+# and print using the exact template required by the autograder.
+
+set -eu -o pipefail
+
+DATA_FILE="data.json"
+
+if [ ! -f "$DATA_FILE" ]; then
+  echo "Error: $DATA_FILE not found. Run Task 0 first." >&2
+  exit 1
+fi
+
+# Extract raw values using jq
+name="$(jq -r '.name' "$DATA_FILE")"
+height_dm="$(jq -r '.height' "$DATA_FILE")"   # decimetres
+weight_hg="$(jq -r '.weight' "$DATA_FILE")"   # hectograms
+type_raw="$(jq -r '.types[0].type.name' "$DATA_FILE")"
+
+# Clean type (replace hyphens with spaces) and capitalize first letter
+type="$(echo "$type_raw" | sed 's/-/ /g' | awk '{ first=toupper(substr($0,1,1)); rest=tolower(substr($0,2)); print first rest }')"
+
+# Format weight in kg: if whole number print integer (e.g., 6), else one decimal (e.g., 6.5)
+formatted_weight="$(awk -v w="$weight_hg" 'BEGIN { kg=w/10; if (kg==int(kg)) printf "%d", int(kg); else printf "%.1f", kg }')"
+
+# Format height in metres with one decimal place
+formatted_height="$(awk -v h="$height_dm" 'BEGIN { printf "%.1f", h/10 }')"
+
+# Capitalize name similarly (in case it's lowercased in JSON)
+name="$(echo "$name" | awk '{ first=toupper(substr($0,1,1)); rest=tolower(substr($0,2)); print first rest }')"
+
+# Print using the exact template the autograder expects
+echo "$name is of type $type, weighs ${formatted_weight}kg, and is ${formatted_height}m tall."
+

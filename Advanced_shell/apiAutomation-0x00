@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+# apiAutomation-0x00
+# Fetch Pikachu data from the PokéAPI and save to data.json.
+# On error, append details to errors.txt.
+
+set -euo pipefail
+
+URL="https://pokeapi.co/api/v2/pokemon/pikachu"
+OUT="data.json"
+ERR="errors.txt"
+TMP="$(mktemp -t api-pikachu.XXXXXX)"
+
+trap 'rm -f "$TMP"' EXIT
+
+timestamp() {
+  date +"%Y-%m-%d %H:%M:%S %z"
+}
+
+# Perform the request: save body to tmp file, capture HTTP status code
+HTTP_CODE="$(curl -sS -w "%{http_code}" -o "$TMP" -H "Accept: application/json" "$URL")" || {
+  # curl returned non-zero (network error, DNS fail, etc.)
+  {
+    echo "[$(timestamp)] CURL ERROR: network/curl failure when requesting $URL"
+    echo "Curl exit (non-zero)."
+    echo "---"
+  } >> "$ERR"
+  echo "Request failed: network/curl error. See $ERR for details." >&2
+  exit 1
+}
+
+# If HTTP 200 -> move tmp file to OUT, otherwise log error details
+if [ "$HTTP_CODE" -eq 200 ]; then
+  mv "$TMP" "$OUT"
+  # optional: validate JSON if jq is present
+  if command -v jq >/dev/null 2>&1; then
+    if ! jq -e . "$OUT" >/dev/null 2>&1; then
+      {
+        echo "[$(timestamp)] PARSE ERROR: downloaded content is not valid JSON for $URL"
+        echo "Saved file: $OUT"
+        echo "---"
+      } >> "$ERR"
+      echo "Downloaded file is not valid JSON. See $ERR." >&2
+      exit 2
+    fi
+  fi
+  echo "Saved response to $OUT"
+  exit 0
+else
+  {
+    echo "[$(timestamp)] HTTP ERROR: $HTTP_CODE when requesting $URL"
+    echo "Response snippet (first 2000 bytes):"
+    head -c 2000 "$TMP"
+    echo -e "\n---"
+  } >> "$ERR"
+  echo "Request failed: HTTP $HTTP_CODE. See $ERR for details." >&2
+  exit 3
+fi

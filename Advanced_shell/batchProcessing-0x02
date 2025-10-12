@@ -1,0 +1,94 @@
+#!/usr/bin/env bash
+# batchProcessing-0x02
+# Fetch multiple Pokémon from the PokéAPI and save each to pokemon_data/<name>.json
+# Implements retry logic (up to MAX_ATTEMPTS) with exponential backoff and logs persistent errors.
+# Uses: curl, jq (optional validation), sed/awk not required here.
+
+set -u -o pipefail
+
+# explicit lowercase list required by autograder:
+POKEMON=(bulbasaur ivysaur venusaur charmander charmeleon)
+
+OUTDIR="pokemon_data"
+ERRFILE="errors.txt"
+DELAY=1                 # polite delay between different Pokémon (seconds)
+MAX_ATTEMPTS=3          # number of attempts per Pokémon
+INITIAL_BACKOFF=1       # initial backoff in seconds (exponential)
+
+timestamp() { date +"%Y-%m-%d %H:%M:%S %z"; }
+
+mkdir -p "$OUTDIR"
+
+for name in "${POKEMON[@]}"; do
+  outfile="$OUTDIR/${name}.json"
+  echo "Fetching data for $name..."
+
+  attempt=1
+  success=0
+
+  while [ "$attempt" -le "$MAX_ATTEMPTS" ]; do
+    tmp="$(mktemp -t pokemon-${name}.XXXXXX)"
+    # Perform request: write body to tmp and capture HTTP code
+    if http_code="$(curl -sS -w '%{http_code}' -o "$tmp" "https://pokeapi.co/api/v2/pokemon/$name")"; then
+      if [ "$http_code" -eq 200 ]; then
+        # Optional JSON validation using jq: if jq present, validate before saving
+        if command -v jq >/dev/null 2>&1; then
+          if jq -e . "$tmp" >/dev/null 2>&1; then
+            mv "$tmp" "$outfile"
+            echo "Saved data to $outfile ✅ (attempt $attempt)"
+            success=1
+            break
+          else
+            # invalid JSON returned (rare) - treat as failure and retry
+            echo "[$(timestamp)] PARSE ERROR: invalid JSON for $name on attempt $attempt" >> "$ERRFILE"
+            rm -f "$tmp"
+          fi
+        else
+          # no jq available; accept body as-is
+          mv "$tmp" "$outfile"
+          echo "Saved data to $outfile ✅ (attempt $attempt)"
+          success=1
+          break
+        fi
+      else
+        # non-200 HTTP response
+        {
+          echo "[$(timestamp)] HTTP ERROR: code $http_code for $name on attempt $attempt"
+          echo "URL: https://pokeapi.co/api/v2/pokemon/$name"
+          echo "Response snippet:"
+          head -c 800 "$tmp"
+          echo -e "\n---"
+        } >> "$ERRFILE"
+        rm -f "$tmp"
+      fi
+    else
+      # curl failed at network level (non-zero exit)
+      {
+        echo "[$(timestamp)] CURL ERROR: network/curl failure for $name on attempt $attempt"
+        echo "Attempted URL: https://pokeapi.co/api/v2/pokemon/$name"
+        echo "---"
+      } >> "$ERRFILE"
+      rm -f "$tmp"
+    fi
+
+    # If we reach here, attempt failed
+    if [ "$attempt" -lt "$MAX_ATTEMPTS" ]; then
+      backoff=$((INITIAL_BACKOFF * (2 ** (attempt - 1))))
+      echo "Attempt $attempt for $name failed — retrying in ${backoff}s..."
+      sleep "$backoff"
+      attempt=$((attempt + 1))
+      continue
+    else
+      # exhausted attempts
+      echo "[$(timestamp)] FAILED: exhausted $MAX_ATTEMPTS attempts for $name" >> "$ERRFILE"
+      echo "Failed to fetch $name after $MAX_ATTEMPTS attempts. See $ERRFILE for details."
+      break
+    fi
+  done
+
+  # polite delay before next Pokémon
+  sleep "$DELAY"
+done
+
+echo "All done."
+

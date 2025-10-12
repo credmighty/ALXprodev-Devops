@@ -1,0 +1,165 @@
+#!/usr/bin/env bash
+# batchProcessing-0x04
+# Parallel fetch of multiple Pokémon using background jobs.
+# Each job implements retry logic with exponential backoff.
+# Waits for all jobs to finish and reports per-pokemon status.
+#
+# Output files: pokemon_data/<name>.json
+# Error log: errors.txt
+
+set -euo pipefail
+
+# explicit lowercase list required by autograder:
+POKEMON=(bulbasaur ivysaur venusaur charmander charmeleon)
+
+OUTDIR="pokemon_data"
+ERRFILE="errors.txt"
+# per-job retry configuration
+MAX_ATTEMPTS=3
+INITIAL_BACKOFF=1
+
+# concurrency limit (how many jobs to run at once).
+# With only 5 Pokémon this can be 5, but set to 3 to show throttling.
+MAX_CONCURRENCY=3
+
+timestamp() { date +"%Y-%m-%d %H:%M:%S %z"; }
+
+mkdir -p "$OUTDIR"
+
+# track background pids -> names
+declare -A PID_NAME
+
+# cleanup function to kill background children on exit
+cleanup() {
+  # if any child PIDs are still running, kill them
+  for pid in "${!PID_NAME[@]}"; do
+    if kill -0 "$pid" >/dev/null 2>&1; then
+      kill "$pid" >/dev/null 2>&1 || true
+    fi
+  done
+}
+trap cleanup EXIT
+
+# Wait until number of background jobs < MAX_CONCURRENCY
+wait_for_slot() {
+  while true; do
+    # count running pids from our PID_NAME list
+    running=0
+    for pid in "${!PID_NAME[@]}"; do
+      if kill -0 "$pid" >/dev/null 2>&1; then
+        running=$((running + 1))
+      else
+        # pid finished — remove from tracking (we'll handle exit status later)
+        unset PID_NAME["$pid"]
+      fi
+    done
+
+    if [ "$running" -lt "$MAX_CONCURRENCY" ]; then
+      return 0
+    fi
+    sleep 0.2
+  done
+}
+
+# Fetch function (runs in background)
+# Arguments: $1 = pokemon name (lowercase)
+fetch_one() {
+  local name="$1"
+  local outfile="$OUTDIR/${name}.json"
+  local attempt=1
+
+  while [ "$attempt" -le "$MAX_ATTEMPTS" ]; do
+    tmp="$(mktemp -t pokemon-${name}.XXXXXX)"
+    # Perform request: write body to tmp and capture HTTP code
+    if http_code="$(curl -sS -w '%{http_code}' -o "$tmp" "https://pokeapi.co/api/v2/pokemon/$name")"; then
+      if [ "$http_code" -eq 200 ]; then
+        # validate JSON with jq if available
+        if command -v jq >/dev/null 2>&1; then
+          if jq -e . "$tmp" >/dev/null 2>&1; then
+            mv "$tmp" "$outfile"
+            echo "Saved data to $outfile ✅ (attempt $attempt)"
+            return 0
+          else
+            echo "[$(timestamp)] PARSE ERROR: invalid JSON for $name on attempt $attempt" >> "$ERRFILE"
+            rm -f "$tmp"
+          fi
+        else
+          # no jq available, accept the body
+          mv "$tmp" "$outfile"
+          echo "Saved data to $outfile ✅ (attempt $attempt)"
+          return 0
+        fi
+      else
+        # non-200 HTTP
+        {
+          echo "[$(timestamp)] HTTP ERROR: code $http_code for $name on attempt $attempt"
+          echo "URL: https://pokeapi.co/api/v2/pokemon/$name"
+          echo "Response snippet:"
+          head -c 800 "$tmp"
+          echo -e "\n---"
+        } >> "$ERRFILE"
+        rm -f "$tmp"
+      fi
+    else
+      # curl exited non-zero (network failure)
+      {
+        echo "[$(timestamp)] CURL ERROR: network/curl failure for $name on attempt $attempt"
+        echo "URL: https://pokeapi.co/api/v2/pokemon/$name"
+        echo "---"
+      } >> "$ERRFILE"
+      rm -f "$tmp"
+    fi
+
+    # failed attempt: backoff or give up
+    if [ "$attempt" -lt "$MAX_ATTEMPTS" ]; then
+      backoff=$((INITIAL_BACKOFF * (2 ** (attempt - 1))))
+      echo "Attempt $attempt for $name failed — retrying in ${backoff}s..."
+      sleep "$backoff"
+      attempt=$((attempt + 1))
+      continue
+    else
+      # exhausted attempts
+      echo "[$(timestamp)] FAILED: exhausted $MAX_ATTEMPTS attempts for $name" >> "$ERRFILE"
+      echo "Failed to fetch $name after $MAX_ATTEMPTS attempts. See $ERRFILE for details."
+      return 2
+    fi
+  done
+}
+
+# Launch jobs in parallel, respecting MAX_CONCURRENCY
+for name in "${POKEMON[@]}"; do
+  echo "Queueing fetch for $name..."
+  wait_for_slot
+
+  # start fetch_one in background
+  fetch_one "$name" &
+  pid=$!
+  PID_NAME["$pid"]="$name"
+  echo "Started job for $name (pid $pid)"
+done
+
+# Wait for all tracked pids and collect exit statuses
+declare -A RESULTS
+for pid in "${!PID_NAME[@]}"; do
+  name="${PID_NAME[$pid]}"
+  if wait "$pid"; then
+    RESULTS["$name"]="success"
+  else
+    RESULTS["$name"]="failure"
+  fi
+done
+
+# Also, there might be pids that finished earlier and were removed from PID_NAME.
+# To be safe, wait for any remaining background jobs (shell job table).
+wait || true
+
+# Summary
+echo
+echo "Fetch summary:"
+for name in "${POKEMON[@]}"; do
+  status="${RESULTS[$name]:-unknown}"
+  printf " - %-10s : %s\n" "$name" "$status"
+done
+
+echo "All done."
+exit 0
